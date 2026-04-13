@@ -98,5 +98,9 @@ class TestExtractSource:
         mem = {"metadata": {"article_source": "HN", "source": "homura-sentinel"}}
         assert extract_source(mem) == "HN"
 
+    def test_source_with_period_in_name(self) -> None:
+        mem = {"content": 'User liked article: "Test" (dev). Source: Dev.to.'}
+        assert extract_source(mem) == "Dev.to"
+
     def test_empty(self) -> None:
         assert extract_source({}) == ""
