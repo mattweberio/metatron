@@ -1,8 +1,7 @@
-.env
 __pycache__/
 *.pyc
-venv/
 *.egg-info/
-prepare_*.tmp
-src/data/
-.pytest_cache/
+build/
+dist/
+venv/
+.env

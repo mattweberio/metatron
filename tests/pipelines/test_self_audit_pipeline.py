@@ -99,6 +99,37 @@ class TestBuildAuditContext:
         result = build_audit_context(config)
         assert "reflections" in result.channels
 
+    @patch("metatron.pipelines.self_audit.create_automem_client")
+    def test_feedback_deduplicates_across_tags(self, mock_automem_f, env_with_required):
+        from metatron.config import MetatronConfig
+
+        config = MetatronConfig.from_env()
+
+        automem = MagicMock()
+
+        def mock_recall(query, tags=None, limit=10):
+            # Same memory returned under multiple tag variants
+            if tags and any(t in tags for t in (
+                "metatron:feedback", "sentinel:feedback", "sentinel:item:feedback"
+            )):
+                return {
+                    "memories": [
+                        {"content": "User liked article: \"Title A\" (tech). Source: HN."},
+                        {"content": "User disliked article: \"Title B\" (ai). Source: Ars."},
+                    ],
+                    "total": 2,
+                }
+            return {"memories": [], "total": 0}
+
+        automem.recall_memories.side_effect = mock_recall
+        mock_automem_f.return_value = automem
+
+        result = build_audit_context(config)
+        # Three tags return the same 2 items each — should be 2, not 6
+        assert len(result.userFeedback) == 2
+        assert "User liked article: \"Title A\" (tech). Source: HN." in result.userFeedback
+        assert "User disliked article: \"Title B\" (ai). Source: Ars." in result.userFeedback
+
     @patch("metatron.pipelines.self_audit.recall_latest_analysis")
     @patch("metatron.pipelines.self_audit.recall_feedback_raw")
     @patch("metatron.pipelines.self_audit.create_automem_client")
