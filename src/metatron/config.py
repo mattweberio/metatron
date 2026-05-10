@@ -1,104 +1,167 @@
-"""Metatron configuration — validated dataclass loaded from environment."""
+"""Metatron configuration — loaded from ~/.config/metatron/config.toml.
+
+XDG-style config location, stdlib tomllib parsing, no .env files, no required
+fields. Sensible defaults so the service runs out of the box; configure the
+[llm] section to enable Sonnet-powered cross-outlet dedup, and the [api]
+section to set a bearer token.
+
+Resolution order for the config file path:
+  1. Explicit path passed to ``from_file``
+  2. ``METATRON_CONFIG`` env var (operator override only)
+  3. ``$XDG_CONFIG_HOME/metatron/config.toml``
+  4. ``~/.config/metatron/config.toml``
+"""
 
 from __future__ import annotations
 
 import os
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from dotenv import load_dotenv
-
 
 class ConfigError(Exception):
-    """Raised when required configuration is missing or invalid."""
-
-    def __init__(self, missing_vars: list[str]) -> None:
-        self.missing_vars = missing_vars
-        vars_str = ", ".join(missing_vars)
-        super().__init__(f"Missing required environment variables: {vars_str}")
-
-
-_REQUIRED_VARS = [
-    "CLAUDE_CLI_PATH",
-    "SLACK_BOT_TOKEN",
-    "AUTOMEM_URL",
-    "AUTOMEM_API_TOKEN",
-]
+    """Raised when the config file is malformed or unreadable."""
 
 
 @dataclass(frozen=True)
-class SlackChannelConfig:
-    """Channel IDs for routing Slack messages by category."""
+class ApiConfig:
+    """HTTP API settings."""
 
-    reflections: str = ""  # SLACK_CHANNEL_REFLECTIONS
-    digest: str = ""  # SLACK_CHANNEL_DIGEST
-    ideas: str = ""  # SLACK_CHANNEL_IDEAS
-    learn: str = ""  # SLACK_CHANNEL_LEARN
-    default: str = ""  # SLACK_CHANNEL_ID (fallback)
+    host: str = "127.0.0.1"
+    port: int = 8765
+    api_token: str = ""
 
-    def get(self, key: str) -> str:
-        """Return channel ID for key, falling back to default if empty."""
-        return getattr(self, key) or self.default
+
+@dataclass(frozen=True)
+class DatabaseConfig:
+    """SQLite path override."""
+
+    path: str = ""
+
+
+@dataclass(frozen=True)
+class LlmConfig:
+    """Anthropic Sonnet wrapper for the dedup tiebreaker."""
+
+    api_key: str = ""
+    model: str = "claude-sonnet-4-6"
+
+
+@dataclass(frozen=True)
+class PollerConfig:
+    """Background poller settings."""
+
+    enabled: bool = True
+    tick_seconds: int = 60  # how often the loop checks for due feeds
+    default_feed_interval_seconds: int = 1800
+    feed_timeout_seconds: int = 30
 
 
 @dataclass(frozen=True)
 class MetatronConfig:
-    """Immutable configuration loaded from environment variables."""
+    """Immutable configuration loaded from TOML."""
 
-    # Required
-    claude_cli_path: str
-    slack_bot_token: str
-    automem_url: str
-    automem_api_token: str
-
-    # Optional with defaults
-    slack_channel_id: str = ""
-    feed_timeout_seconds: int = 30
-    max_articles_per_feed: int = 10
-    max_digest_items: int = 12
-    filter_hours: int = 8
-    claude_timeout_seconds: int = 300
-    github_username: str = ""
-    github_active_days: int = 30
+    api: ApiConfig = field(default_factory=ApiConfig)
+    database: DatabaseConfig = field(default_factory=DatabaseConfig)
+    llm: LlmConfig = field(default_factory=LlmConfig)
+    poller: PollerConfig = field(default_factory=PollerConfig)
     log_dir: Path = field(default_factory=lambda: Path("logs"))
 
-    # Channel routing (SLACK-27)
-    slack_channels: SlackChannelConfig = field(default_factory=SlackChannelConfig)
+    @staticmethod
+    def default_config_path() -> Path:
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        base = Path(xdg) if xdg else Path.home() / ".config"
+        return base / "metatron" / "config.toml"
 
     @classmethod
-    def from_env(cls) -> MetatronConfig:
-        """Load config from environment variables.
+    def from_file(cls, path: Path | None = None) -> MetatronConfig:
+        """Load config from TOML. If path is None, follow the resolution order.
 
-        Loads .env from the metatron package root (two levels up from this file)
-        so config works regardless of CWD (cron, systemd, etc.).
-        Raises ConfigError listing every missing required variable at once.
+        Missing file is OK — returns an all-defaults config. Malformed TOML
+        raises ConfigError.
         """
-        package_root = Path(__file__).resolve().parent.parent.parent
-        load_dotenv(package_root / ".env")
+        if path is None:
+            override = os.environ.get("METATRON_CONFIG")
+            path = Path(override) if override else cls.default_config_path()
 
-        missing = [v for v in _REQUIRED_VARS if not os.environ.get(v)]
-        if missing:
-            raise ConfigError(missing)
+        if not path.exists():
+            return cls()
+
+        try:
+            with path.open("rb") as fh:
+                data = tomllib.load(fh)
+        except (OSError, tomllib.TOMLDecodeError) as e:
+            raise ConfigError(f"Failed to read {path}: {e}") from e
+
+        return cls._from_dict(data)
+
+    @classmethod
+    def _from_dict(cls, data: dict) -> MetatronConfig:
+        api_section = data.get("api", {}) or {}
+        db_section = data.get("database", {}) or {}
+        llm_section = data.get("llm", {}) or {}
+        poller_section = data.get("poller", {}) or {}
+        logging_section = data.get("logging", {}) or {}
 
         return cls(
-            claude_cli_path=os.environ["CLAUDE_CLI_PATH"],
-            slack_bot_token=os.environ["SLACK_BOT_TOKEN"],
-            automem_url=os.environ["AUTOMEM_URL"],
-            automem_api_token=os.environ["AUTOMEM_API_TOKEN"],
-            slack_channel_id=os.environ.get("SLACK_CHANNEL_ID", ""),
-            feed_timeout_seconds=int(os.environ.get("FEED_TIMEOUT_SECONDS", "30")),
-            max_articles_per_feed=int(os.environ.get("MAX_ARTICLES_PER_FEED", "10")),
-            max_digest_items=int(os.environ.get("MAX_DIGEST_ITEMS", "12")),
-            filter_hours=int(os.environ.get("FILTER_HOURS", "8")),
-            claude_timeout_seconds=int(os.environ.get("CLAUDE_TIMEOUT_SECONDS", "300")),
-            github_username=os.environ.get("GITHUB_USERNAME", ""),
-            github_active_days=int(os.environ.get("GITHUB_ACTIVE_DAYS", "30")),
-            log_dir=Path(os.environ.get("LOG_DIR", "logs")),
-            slack_channels=SlackChannelConfig(
-                reflections=os.environ.get("SLACK_CHANNEL_REFLECTIONS", ""),
-                digest=os.environ.get("SLACK_CHANNEL_DIGEST", ""),
-                ideas=os.environ.get("SLACK_CHANNEL_IDEAS", ""),
-                learn=os.environ.get("SLACK_CHANNEL_LEARN", ""),
-                default=os.environ.get("SLACK_CHANNEL_ID", ""),
+            api=ApiConfig(
+                host=str(api_section.get("host", "127.0.0.1")),
+                port=int(api_section.get("port", 8765)),
+                api_token=str(api_section.get("api_token", "")),
             ),
+            database=DatabaseConfig(path=str(db_section.get("path", ""))),
+            llm=LlmConfig(
+                api_key=str(llm_section.get("api_key", "")),
+                model=str(llm_section.get("model", "claude-sonnet-4-6")),
+            ),
+            poller=PollerConfig(
+                enabled=bool(poller_section.get("enabled", True)),
+                tick_seconds=int(poller_section.get("tick_seconds", 60)),
+                default_feed_interval_seconds=int(
+                    poller_section.get("default_feed_interval_seconds", 1800)
+                ),
+                feed_timeout_seconds=int(
+                    poller_section.get("feed_timeout_seconds", 30)
+                ),
+            ),
+            log_dir=Path(str(logging_section.get("dir", "logs"))),
         )
+
+
+DEFAULT_CONFIG_TEMPLATE = """\
+# Metatron configuration
+# Location: ~/.config/metatron/config.toml
+# Override with METATRON_CONFIG=/path/to/config.toml
+
+[api]
+# HTTP server bind. Default 127.0.0.1 (localhost-only).
+host = "127.0.0.1"
+port = 8765
+# Bearer token clients must present. Leave empty to disable auth (dev only).
+api_token = ""
+
+[database]
+# Override the default SQLite path. Empty = ~/.local/share/metatron/metatron.db
+path = ""
+
+[llm]
+# Anthropic API key for the cross-outlet dedup tiebreaker (Claude Sonnet).
+# Without this, dedup falls back to URL + normalized-title matching only —
+# cross-outlet duplicates from different sources will leak through.
+api_key = ""
+model = "claude-sonnet-4-6"
+
+[poller]
+# Background polling. Disable to fetch only on-demand via /refresh.
+enabled = true
+# How often the loop wakes up to check for due feeds.
+tick_seconds = 60
+# Default polling interval per feed (overridable per feed).
+default_feed_interval_seconds = 1800
+# Per-feed HTTP timeout when polling.
+feed_timeout_seconds = 30
+
+[logging]
+dir = "logs"
+"""

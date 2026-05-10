@@ -1,234 +1,201 @@
-"""Metatron CLI entry point — dispatches to pipeline modules."""
+"""Metatron CLI.
+
+Subcommands:
+  metatron serve                — run the HTTP API + background poller
+  metatron config init          — write a starter config to ~/.config/metatron/config.toml
+  metatron config show          — print the resolved config
+  metatron seed-feeds <project> <feeds.json>
+                                — bulk-add feeds to a project from a JSON file
+"""
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
+import os
 import sys
-from metatron.config import ConfigError, MetatronConfig
-from metatron.pipelines.checkin import build_checkin_context
-from metatron.pipelines.digest import PrepareResult, run_prepare
-from metatron.pipelines.feedback_analysis import run_feedback_analysis
-from metatron.pipelines.github_scan import run_github_scan
-from metatron.pipelines.idea_tickets import run_idea_ticket_generation
-from metatron.pipelines.learn import build_learn_context
-from metatron.pipelines.meta_reflect import load_feeds, build_meta_reflection_context
-from metatron.pipelines.metime import build_metime_context
-from metatron.pipelines.self_audit import build_audit_context
-from metatron.infra.orchestrator import emit_pipeline_event
+from pathlib import Path
+
+from metatron.config import (
+    DEFAULT_CONFIG_TEMPLATE,
+    ConfigError,
+    MetatronConfig,
+)
 
 logger = logging.getLogger("metatron.cli")
 
-# Hardcoded fallback — used only if feeds.json is missing or unreadable.
-_FALLBACK_FEEDS: list[dict] = [
-    {"name": "Hacker News", "url": "https://hnrss.org/frontpage", "category": "tech"},
-    {"name": "Ars Technica", "url": "https://feeds.arstechnica.com/arstechnica/index", "category": "tech"},
-    {"name": "The Verge", "url": "https://www.theverge.com/rss/index.xml", "category": "tech"},
-    {"name": "TechCrunch AI", "url": "https://techcrunch.com/category/artificial-intelligence/feed/", "category": "ai"},
-    {"name": "MIT Tech Review", "url": "https://www.technologyreview.com/feed/", "category": "ai"},
-    {"name": "Dev.to", "url": "https://dev.to/feed", "category": "dev"},
-    {"name": "Paul Graham", "url": "https://program247365.github.io/paulgraham-rss/rss.xml", "category": "writing", "filter_hours": 720},
-    {"name": "Stratechery", "url": "https://stratechery.com/feed/", "category": "writing", "filter_hours": 168},
-]
+
+def _resolve_config_path() -> Path:
+    override = os.environ.get("METATRON_CONFIG")
+    return Path(override) if override else MetatronConfig.default_config_path()
 
 
-def _get_feeds() -> list[dict]:
-    """Load feeds from feeds.json, falling back to hardcoded list."""
-    feeds = load_feeds()
-    if feeds:
-        enabled = [f for f in feeds if f.get("enabled", True)]
-        logger.info(f"Loaded {len(enabled)} enabled feeds from feeds.json")
-        return enabled
-    logger.warning("feeds.json not found or empty, using fallback feed list")
-    return _FALLBACK_FEEDS
+def _cmd_config_init() -> int:
+    path = _resolve_config_path()
+    if path.exists():
+        print(f"Config already exists: {path}", file=sys.stderr)
+        return 1
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(DEFAULT_CONFIG_TEMPLATE, encoding="utf-8")
+    print(f"Wrote starter config to {path}")
+    return 0
 
 
+def _cmd_config_show() -> int:
+    path = _resolve_config_path()
+    try:
+        config = MetatronConfig.from_file()
+    except ConfigError as e:
+        print(f"Configuration error: {e}", file=sys.stderr)
+        return 1
+    print(f"Config path:        {path}")
+    print(f"Exists:             {path.exists()}")
+    print(f"API host:port:      {config.api.host}:{config.api.port}")
+    print(f"API token set:      {'yes' if config.api.api_token else 'no (open)'}")
+    print(f"LLM tiebreaker:     {'enabled' if config.llm.api_key else 'disabled'}")
+    print(f"LLM model:          {config.llm.model}")
+    print(f"Poller enabled:     {config.poller.enabled}")
+    print(f"Poller tick:        {config.poller.tick_seconds}s")
+    print(f"Feed interval:      {config.poller.default_feed_interval_seconds}s")
+    return 0
 
-def main(args: list[str] | None = None) -> None:
-    """CLI entry point. Parses args, loads config, dispatches to pipeline."""
+
+def _cmd_serve() -> int:
+    import uvicorn
+
+    from metatron.api import create_app
+    from metatron.db import Database, default_db_path
+    from metatron.llm import SameStoryJudge
+    from metatron.poller import Poller
+
+    try:
+        config = MetatronConfig.from_file()
+    except ConfigError as e:
+        print(f"Configuration error: {e}", file=sys.stderr)
+        return 1
+
+    db_path = Path(config.database.path) if config.database.path else default_db_path()
+    db = Database(path=db_path)
+    judge = SameStoryJudge(api_key=config.llm.api_key, model=config.llm.model)
+    poller = Poller(
+        db=db,
+        judge=judge,
+        tick_seconds=config.poller.tick_seconds,
+        feed_timeout_seconds=config.poller.feed_timeout_seconds,
+    )
+    app = create_app(config=config, db=db, judge=judge, poller=poller)
+
+    uvicorn.run(
+        app,
+        host=config.api.host,
+        port=config.api.port,
+        log_level="info",
+    )
+    return 0
+
+
+def _cmd_seed_feeds(project_name: str, feeds_path: str) -> int:
+    from metatron.db import Database, default_db_path
+
+    path = Path(feeds_path)
+    if not path.exists():
+        print(f"feeds file not found: {path}", file=sys.stderr)
+        return 1
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        print(f"feeds file not valid JSON: {e}", file=sys.stderr)
+        return 1
+    feeds = data.get("feeds", data if isinstance(data, list) else [])
+    if not feeds:
+        print("no feeds found in input", file=sys.stderr)
+        return 1
+
+    config = MetatronConfig.from_file()
+    db_path = Path(config.database.path) if config.database.path else default_db_path()
+    db = Database(path=db_path)
+
+    existing = next(
+        (p for p in db.list_projects() if p["name"] == project_name), None
+    )
+    if existing is None:
+        project = db.create_project(project_name)
+    else:
+        project = existing
+    project_id = project["id"]
+
+    added = 0
+    skipped = 0
+    for feed in feeds:
+        url = feed.get("url")
+        name = feed.get("name") or url
+        category = feed.get("category", "")
+        if not url:
+            skipped += 1
+            continue
+        try:
+            db.add_feed(
+                project_id=project_id,
+                url=url,
+                name=name,
+                category=category,
+                poll_interval_seconds=int(
+                    feed.get(
+                        "poll_interval_seconds",
+                        config.poller.default_feed_interval_seconds,
+                    )
+                ),
+            )
+            added += 1
+        except Exception as e:
+            print(f"  skip {url}: {e}", file=sys.stderr)
+            skipped += 1
+    print(f"Project: {project_name} ({project_id})")
+    print(f"Added:   {added}")
+    print(f"Skipped: {skipped}")
+    return 0
+
+
+def main(args: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    parser = argparse.ArgumentParser(description="Metatron — news curation and personality system")
-    parser.add_argument("--prepare", action="store_true", help="Gather/prepare digest data — output JSON for Cortex signal")
-    parser.add_argument("--prepare-checkin", action="store_true", help="Gather check-in context — output JSON for Cortex signal")
-    parser.add_argument("--prepare-learn", action="store_true", help="Gather learning context — output JSON for Cortex signal")
-    parser.add_argument("--github", action="store_true", help="Scan GitHub repos")
-    parser.add_argument("--prepare-meta-reflect", action="store_true", help="Gather meta-reflection context — output JSON for Cortex signal")
-    parser.add_argument("--prepare-audit", action="store_true", help="Gather self-audit context — output JSON for Cortex signal")
-    parser.add_argument("--prepare-metime", action="store_true", help="Gather creative reading material — output JSON for Cortex writing signal")
-    parser.add_argument("--feedback-analysis", action="store_true", help="Run weekly feedback analysis (preference drift, engagement rates)")
-    parser.add_argument("--idea-tickets", action="store_true", help="Generate ticket drafts from liked project ideas (runs after digest)")
+    from metatron import __version__
+
+    parser = argparse.ArgumentParser(
+        description="Metatron — multi-project RSS feed manager with cross-outlet deduplication",
+    )
+    parser.add_argument("--version", action="version", version=f"metatron {__version__}")
+    sub = parser.add_subparsers(dest="subcommand")
+
+    sub.add_parser("serve", help="Run the HTTP API + background poller")
+
+    cfg = sub.add_parser("config", help="Config management")
+    cfg.add_argument("action", choices=["init", "show"])
+
+    seed = sub.add_parser("seed-feeds", help="Bulk-add feeds to a project from JSON")
+    seed.add_argument("project", help="Project name (created if missing)")
+    seed.add_argument("feeds_path", help="Path to a JSON file with feeds")
 
     parsed = parser.parse_args(args)
 
-    # Check if any command was given
-    has_command = any([
-        parsed.prepare, parsed.prepare_checkin, parsed.prepare_learn,
-        parsed.github, parsed.prepare_meta_reflect, parsed.prepare_audit,
-        parsed.prepare_metime, parsed.feedback_analysis, parsed.idea_tickets,
-    ])
-    if not has_command:
-        parser.print_help()
-        return
+    if parsed.subcommand == "serve":
+        return _cmd_serve()
+    if parsed.subcommand == "config":
+        if parsed.action == "init":
+            return _cmd_config_init()
+        if parsed.action == "show":
+            return _cmd_config_show()
+    if parsed.subcommand == "seed-feeds":
+        return _cmd_seed_feeds(parsed.project, parsed.feeds_path)
 
-    try:
-        config = MetatronConfig.from_env()
-    except ConfigError as e:
-        print(f"Configuration error: {e}", file=sys.stderr)
-        sys.exit(1)
-
-    feeds = _get_feeds()
-
-    if parsed.prepare:
-        import json as _json
-        result = run_prepare(config, feeds=feeds)
-        if result.error:
-            logger.error(f"Prepare failed: {result.error}")
-            sys.exit(1)
-        # Output JSON to stdout for piping to Cortex signal
-        payload = {
-            "type": "digest-prepared",
-            "date": result.date,
-            "articles": result.articles,
-            "article_count": result.article_count,
-            "context": result.context,
-            "feedback_context": result.feedback_context,
-            "previous_ideas": result.previous_ideas,
-            "cortex_goals": result.cortex_goals,
-            "channels": result.channels,
-        }
-        # Include curation goal ID for explicit signal-to-goal binding
-        if result.curation_goal_id:
-            payload["goalId"] = result.curation_goal_id
-        print(_json.dumps(payload))
-        return
-    elif parsed.prepare_checkin:
-        import json as _json
-        from datetime import datetime, timezone
-        result = build_checkin_context(config)
-        if result.error:
-            logger.error(f"Prepare checkin failed: {result.error}")
-            sys.exit(1)
-        payload = {
-            "type": "checkin-prepared",
-            "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-            "recentReflections": result.recentReflections,
-            "recentIdeas": result.recentIdeas,
-            "userProfile": result.userProfile,
-            "channels": result.channels,
-        }
-        print(_json.dumps(payload))
-        return
-    elif parsed.prepare_learn:
-        import json as _json
-        from datetime import datetime, timezone
-        result = build_learn_context(config)
-        if result.error:
-            logger.error(f"Prepare learn failed: {result.error}")
-            sys.exit(1)
-        payload = {
-            "type": "learn-prepared",
-            "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-            "knownAnswers": result.knownAnswers,
-            "previouslyAsked": result.previouslyAsked,
-            "channels": result.channels,
-        }
-        print(_json.dumps(payload))
-        return
-    elif parsed.github:
-        result = run_github_scan(config)
-        logger.info(f"GitHub scan: repos={result.repos_found}, stored={result.summaries_stored}")
-    elif parsed.prepare_meta_reflect:
-        import json as _json
-        from datetime import datetime, timezone
-        from dataclasses import asdict
-        result = build_meta_reflection_context(config)
-        if result.error:
-            logger.error(f"Prepare meta-reflect failed: {result.error}")
-            sys.exit(1)
-        payload = {
-            "type": "meta-reflect-prepared",
-            "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-            "recentReflections": result.recentReflections,
-            "recentMetaReflections": result.recentMetaReflections,
-            "devLog": result.devLog,
-            "userFeedback": result.userFeedback,
-            "feedbackAnalysis": result.feedbackAnalysis,
-            "feedSources": result.feedSources,
-            "userContext": result.userContext,
-            "previousProposals": result.previousProposals,
-            "proceduralDefaults": result.proceduralDefaults,
-            "channels": result.channels,
-        }
-        print(_json.dumps(payload))
-        return
-    elif parsed.prepare_audit:
-        import json as _json
-        from datetime import datetime, timezone
-        known_sources = [f.get("name", "") for f in feeds if f.get("name")]
-        result = build_audit_context(config, known_sources=known_sources)
-        if result.error:
-            logger.error(f"Prepare audit failed: {result.error}")
-            sys.exit(1)
-        payload = {
-            "type": "self-audit-prepared",
-            "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-            "devLogEntries": result.devLogEntries,
-            "recentMetaReflections": result.recentMetaReflections,
-            "recentDeepReflections": result.recentDeepReflections,
-            "userFeedback": result.userFeedback,
-            "feedEngagementSummary": result.feedEngagementSummary,
-            "zeroEngagementFeeds": result.zeroEngagementFeeds,
-            "channels": result.channels,
-        }
-        print(_json.dumps(payload))
-        return
-    elif parsed.prepare_metime:
-        import json as _json
-        result = build_metime_context(config, feeds=feeds)
-        if result.error:
-            logger.error(f"Prepare me-time failed: {result.error}")
-            sys.exit(1)
-        payload = {
-            "type": "metime-prepared",
-            "date": result.date,
-            "articles": result.articles,
-            "article_count": result.article_count,
-        }
-        print(_json.dumps(payload))
-        return
-    elif parsed.feedback_analysis:
-        known_sources = [f.get("name", "") for f in feeds if f.get("name")]
-        result = run_feedback_analysis(config, known_sources=known_sources)
-        logger.info(
-            f"Feedback analysis: total={result.total_feedback}, "
-            f"drift_signals={len(result.drift_signals)}, "
-            f"zero_engagement={len(result.zero_engagement_sources)}, "
-            f"stored={result.stored}, error={result.error}"
-        )
-        emit_pipeline_event("feedback-analysis", success=result.error is None, payload={
-            "content": f"Feedback analysis completed — {result.total_feedback} signals, {len(result.drift_signals)} drift signals",
-            "total_feedback": result.total_feedback,
-            "drift_signals": len(result.drift_signals),
-            "zero_engagement_sources": result.zero_engagement_sources,
-        })
-    elif parsed.idea_tickets:
-        result = run_idea_ticket_generation(config)
-        logger.info(
-            f"Idea tickets: drafted={result.drafted}, skipped={result.skipped}, "
-            f"failed={result.failed}, error={result.error}"
-        )
-        emit_pipeline_event("idea-tickets", success=result.error is None, payload={
-            "content": f"Idea ticket drafts generated — {result.drafted} drafted, {result.skipped} skipped, {result.failed} failed",
-            "drafted": result.drafted,
-            "skipped": result.skipped,
-            "failed": result.failed,
-        })
+    parser.print_help()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

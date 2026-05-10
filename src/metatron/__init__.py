@@ -1,48 +1,41 @@
-"""Metatron — news curation and personality system."""
+"""Metatron — multi-project RSS feed manager with cross-outlet deduplication."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
-from metatron.config import ConfigError, MetatronConfig, SlackChannelConfig
-from metatron.domain.context import extract_memory_contents
-from metatron.domain.feed_filters import filter_previously_shown, filter_recent
-from metatron.infra.automem import AutoMemClient, create_automem_client
-from metatron.infra.feeds import FeedFetcher, create_feed_fetcher
-from metatron.infra.github import GitHubClient, create_github_client
-from metatron.pipelines import (
-    CheckinPrepareResult,
-    MetaReflectPrepareResult,
-    PrepareResult,
-    GitHubScanResult,
-    LearnPrepareResult,
-    build_checkin_context,
-    build_meta_reflection_context,
-    build_learn_context,
-    run_prepare,
-    run_github_scan,
+from metatron.config import (
+    ApiConfig,
+    ConfigError,
+    DatabaseConfig,
+    LlmConfig,
+    MetatronConfig,
+    PollerConfig,
 )
+from metatron.db import Database
+from metatron.dedup import DedupConfig, DedupDecision, decide
+from metatron.llm import JudgmentInput, SameStoryJudge, Verdict
+from metatron.normalize import canonicalize_url, jaccard, normalize_title, tokenize
+from metatron.poller import Poller, poll_one_feed, refresh_project_now
 
 __all__ = [
     "__version__",
-    "AutoMemClient",
-    "CheckinPrepareResult",
+    "ApiConfig",
     "ConfigError",
-    "PrepareResult",
-    "extract_memory_contents",
-    "FeedFetcher",
-    "GitHubClient",
-    "GitHubScanResult",
-    "LearnPrepareResult",
-    "MetaReflectPrepareResult",
+    "Database",
+    "DatabaseConfig",
+    "DedupConfig",
+    "DedupDecision",
+    "JudgmentInput",
+    "LlmConfig",
     "MetatronConfig",
-    "SlackChannelConfig",
-    "create_automem_client",
-    "create_feed_fetcher",
-    "create_github_client",
-    "filter_previously_shown",
-    "filter_recent",
-    "run_prepare",
-    "run_github_scan",
-    "build_checkin_context",
-    "build_learn_context",
-    "build_meta_reflection_context",
+    "Poller",
+    "PollerConfig",
+    "SameStoryJudge",
+    "Verdict",
+    "canonicalize_url",
+    "decide",
+    "jaccard",
+    "normalize_title",
+    "poll_one_feed",
+    "refresh_project_now",
+    "tokenize",
 ]
