@@ -13,13 +13,22 @@ from metatron.api import create_app
 from metatron.config import ApiConfig, MetatronConfig
 from metatron.db import Database
 from metatron.fetcher import FetchedItem
-from metatron.llm import SameStoryJudge
+from metatron.llm import BatchJudge
+
+
+class _NoopJudge(BatchJudge):
+    @property
+    def enabled(self) -> bool:  # type: ignore[override]
+        return False
+
+    def cluster(self, items):  # type: ignore[override]
+        return []
 
 
 def _client(tmp_path: Path, *, api_token: str = "") -> tuple[TestClient, Database]:
     db = Database(path=tmp_path / "metatron.db")
     config = MetatronConfig(api=ApiConfig(host="127.0.0.1", port=0, api_token=api_token))
-    judge = SameStoryJudge(api_key="")
+    judge = _NoopJudge()
     app = create_app(config=config, db=db, judge=judge, poller=None)
     return TestClient(app), db
 

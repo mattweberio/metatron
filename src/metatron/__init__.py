@@ -11,31 +11,41 @@ from metatron.config import (
     PollerConfig,
 )
 from metatron.db import Database
-from metatron.dedup import DedupConfig, DedupDecision, decide
-from metatron.llm import JudgmentInput, SameStoryJudge, Verdict
+from metatron.dedup import (
+    BatchPlan,
+    CheapDecision,
+    DedupConfig,
+    build_batch_plan,
+    cheap_decide,
+    run_batch,
+)
+from metatron.llm import BatchJudge, ClusterGroup, ClusterItem
 from metatron.normalize import canonicalize_url, jaccard, normalize_title, tokenize
-from metatron.poller import Poller, poll_one_feed, refresh_project_now
+from metatron.poller import Poller, poll_feeds, refresh_project_now
 
 __all__ = [
     "__version__",
     "ApiConfig",
+    "BatchJudge",
+    "BatchPlan",
+    "CheapDecision",
+    "ClusterGroup",
+    "ClusterItem",
     "ConfigError",
     "Database",
     "DatabaseConfig",
     "DedupConfig",
-    "DedupDecision",
-    "JudgmentInput",
     "LlmConfig",
     "MetatronConfig",
     "Poller",
     "PollerConfig",
-    "SameStoryJudge",
-    "Verdict",
+    "build_batch_plan",
     "canonicalize_url",
-    "decide",
+    "cheap_decide",
     "jaccard",
     "normalize_title",
-    "poll_one_feed",
+    "poll_feeds",
     "refresh_project_now",
+    "run_batch",
     "tokenize",
 ]

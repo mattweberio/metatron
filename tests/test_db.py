@@ -103,9 +103,11 @@ class TestArticlesAndClusters:
         )
         assert db.get_article(art["id"])["title"] == "Hello"
 
-    def test_unique_canonical_url_per_project(self, db: Database) -> None:
+    def test_unique_canonical_url_per_project_is_noop(self, db: Database) -> None:
+        """Race-safe: the second insert with the same canonical URL returns
+        None instead of raising. Concurrent pollers must not crash on this."""
         p = db.create_project("alpha")
-        db.insert_article(
+        first = db.insert_article(
             {
                 "project_id": p["id"],
                 "canonical_url": "https://x/1",
@@ -114,16 +116,17 @@ class TestArticlesAndClusters:
                 "title": "Hello",
             }
         )
-        with pytest.raises(sqlite3.IntegrityError):
-            db.insert_article(
-                {
-                    "project_id": p["id"],
-                    "canonical_url": "https://x/1",
-                    "source_url": "https://x/1",
-                    "source": "X",
-                    "title": "Hello",
-                }
-            )
+        assert first is not None
+        second = db.insert_article(
+            {
+                "project_id": p["id"],
+                "canonical_url": "https://x/1",
+                "source_url": "https://x/1?utm_source=feed",
+                "source": "X",
+                "title": "Hello",
+            }
+        )
+        assert second is None
 
     def test_list_articles_deduped_returns_canonicals_only(self, db: Database) -> None:
         p = db.create_project("alpha")

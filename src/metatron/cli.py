@@ -53,12 +53,32 @@ def _cmd_config_show() -> int:
     print(f"Exists:             {path.exists()}")
     print(f"API host:port:      {config.api.host}:{config.api.port}")
     print(f"API token set:      {'yes' if config.api.api_token else 'no (open)'}")
-    print(f"LLM tiebreaker:     {'enabled' if config.llm.api_key else 'disabled'}")
-    print(f"LLM model:          {config.llm.model}")
+    print(f"LLM tiebreaker:     {'enabled' if config.llm.enabled else 'disabled'}")
+    print(f"LLM model:          {config.llm.model} (via {config.llm.binary} CLI)")
     print(f"Poller enabled:     {config.poller.enabled}")
     print(f"Poller tick:        {config.poller.tick_seconds}s")
     print(f"Feed interval:      {config.poller.default_feed_interval_seconds}s")
     return 0
+
+
+def _build_judge(config: MetatronConfig) -> "BatchJudge":
+    from metatron.llm import BatchJudge as _Judge
+
+    if not config.llm.enabled:
+        class _Disabled(_Judge):
+            @property
+            def enabled(self) -> bool:  # type: ignore[override]
+                return False
+
+            def cluster(self, items):  # type: ignore[override]
+                return []
+
+        return _Disabled(model=config.llm.model, binary=config.llm.binary)
+    return _Judge(
+        model=config.llm.model,
+        binary=config.llm.binary,
+        idle_timeout=config.llm.idle_timeout_seconds,
+    )
 
 
 def _cmd_serve() -> int:
@@ -66,7 +86,7 @@ def _cmd_serve() -> int:
 
     from metatron.api import create_app
     from metatron.db import Database, default_db_path
-    from metatron.llm import SameStoryJudge
+    from metatron.llm import BatchJudge
     from metatron.poller import Poller
 
     try:
@@ -77,7 +97,7 @@ def _cmd_serve() -> int:
 
     db_path = Path(config.database.path) if config.database.path else default_db_path()
     db = Database(path=db_path)
-    judge = SameStoryJudge(api_key=config.llm.api_key, model=config.llm.model)
+    judge = _build_judge(config)
     poller = Poller(
         db=db,
         judge=judge,

@@ -1,34 +1,35 @@
-"""Layered deduplication pipeline.
+"""Deduplication pipeline.
 
-Given a candidate article and the project's recent history, decide whether
-this article is new (start its own cluster) or a duplicate of an existing
-story (join that cluster, do not surface).
+Two phases per refresh:
 
-Layers, cheap to expensive:
-  L1. Canonical URL match — exact duplicate, drop.
-  L2. Normalized title match — same headline modulo prefix/punct, attach.
-  L3. Token overlap (Jaccard ≥ token_threshold) on title + lead — candidate
-      pair, advance to L4.
-  L4. Sonnet "same story?" yes/no — definitive merge or keep-separate.
+  Phase A (cheap, per-item):
+    - L1: exact canonical-URL match → drop as duplicate.
+    - L2: normalized-title match (lowercase, punctuation stripped, common
+      newsroom prefixes removed) → attach to that existing article's cluster.
 
-When the LLM is disabled (no API key configured), L4 is conservative:
-candidates that did not collapse at L1/L2 are treated as NEW stories. We
-prefer a few duplicates surviving over silently merging different stories.
+  Phase B (batched, one LLM call):
+    - For every candidate that survived A, pair it with the recent-history
+      articles whose token overlap exceeds ``llm_threshold``.
+    - Send the union of (candidates + their candidate-history peers) to
+      Claude in a single batched prompt asking "which of these report the
+      same story?".
+    - Apply the returned clusters: each candidate either joins an
+      existing cluster (matched against history) or starts a new one
+      with another candidate.
 
-Returns a ``DedupDecision`` with one of:
-  - ``status='new'``         — first time we've seen this story
-  - ``status='duplicate'``   — exact dupe of an existing article
-  - ``status='cluster'``     — joins an existing cluster (same story,
-                                different outlet)
+This collapses dozens of per-pair CLI calls (each with ~5–10 s overhead)
+into one prompt, while still giving the model rich pairwise context to
+work with.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterable
 
-from metatron.llm import JudgmentInput, SameStoryJudge, Verdict
+from metatron.llm import BatchJudge, ClusterItem
 from metatron.normalize import canonicalize_url, jaccard, normalize_title, tokenize
 
 logger = logging.getLogger(__name__)
@@ -36,106 +37,174 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class DedupConfig:
-    token_threshold: float = 0.45
-    llm_threshold: float = 0.12
+    llm_threshold: float = 0.12  # min token overlap for a history pairing to be sent to the LLM
+    history_pair_cap: int = 5    # cap candidate-history peers added per candidate
 
 
 @dataclass
-class DedupDecision:
-    status: str  # "new" | "duplicate" | "cluster"
+class CheapDecision:
+    """Result of Phase A (cheap layers)."""
+
+    status: str  # "duplicate" | "cluster" | "candidate"
     canonical_article_id: str | None = None
     cluster_id: str | None = None
     reason: str = ""
 
 
-def decide(
-    candidate: dict[str, Any],
-    history: list[dict[str, Any]],
-    judge: SameStoryJudge,
-    *,
-    config: DedupConfig | None = None,
-) -> DedupDecision:
-    """Run the layered pipeline. ``candidate`` and ``history`` are dicts
-    shaped like article rows from the db module (canonical_url, title,
-    summary, body, cluster_id, id).
+def cheap_decide(
+    candidate: dict[str, Any], history: list[dict[str, Any]]
+) -> CheapDecision:
+    """Run Phase A (URL + normalized-title layers).
+
+    Returns:
+      - status="duplicate": exact canonical URL already exists.
+      - status="cluster":   normalized title matches an existing article.
+      - status="candidate": needs LLM review in Phase B.
     """
-    cfg = config or DedupConfig()
     cand_url = candidate.get("canonical_url") or canonicalize_url(
         candidate.get("source_url", "")
     )
     cand_title_norm = normalize_title(candidate.get("title", ""))
-    cand_text = _lead_text(candidate)
-    cand_tokens = tokenize(cand_text)
 
-    # L1 — canonical URL match
     for row in history:
         if row.get("canonical_url") and row["canonical_url"] == cand_url:
-            return DedupDecision(
+            return CheapDecision(
                 status="duplicate",
                 canonical_article_id=row["id"],
                 cluster_id=row.get("cluster_id"),
                 reason="canonical url match",
             )
 
-    # L2 — normalized title match
     for row in history:
         if cand_title_norm and normalize_title(row.get("title", "")) == cand_title_norm:
-            return DedupDecision(
+            return CheapDecision(
                 status="cluster",
                 canonical_article_id=row["id"],
                 cluster_id=row.get("cluster_id"),
                 reason="normalized title match",
             )
 
-    # L3 — token overlap shortlist
-    shortlist: list[tuple[float, dict[str, Any]]] = []
-    for row in history:
-        row_tokens = tokenize(_lead_text(row))
-        score = jaccard(cand_tokens, row_tokens)
-        if score >= cfg.llm_threshold:
-            shortlist.append((score, row))
-    shortlist.sort(key=lambda t: t[0], reverse=True)
+    return CheapDecision(status="candidate", reason="needs LLM review")
 
-    if not shortlist:
-        return DedupDecision(status="new", reason="no shortlist match")
 
-    # If overlap is very strong and judge unavailable, still take the call.
-    top_score, top_row = shortlist[0]
-    if top_score >= cfg.token_threshold and not judge.enabled:
-        return DedupDecision(
-            status="cluster",
-            canonical_article_id=top_row["id"],
-            cluster_id=top_row.get("cluster_id"),
-            reason=f"token overlap {top_score:.2f} (no LLM)",
-        )
+@dataclass
+class BatchPlan:
+    """Inputs for the batched LLM call.
 
-    # L4 — LLM tiebreaker
-    if judge.enabled:
-        for score, row in shortlist[:5]:  # cap at top 5 to bound cost
-            verdict = judge.judge(
-                JudgmentInput(
-                    title_a=candidate.get("title", ""),
-                    body_a=_lead_text(candidate),
-                    source_a=candidate.get("source", ""),
-                    title_b=row.get("title", ""),
-                    body_b=_lead_text(row),
-                    source_b=row.get("source", ""),
-                )
-            )
-            if verdict == Verdict.SAME:
-                return DedupDecision(
-                    status="cluster",
-                    canonical_article_id=row["id"],
-                    cluster_id=row.get("cluster_id"),
-                    reason=f"LLM verdict same (overlap {score:.2f})",
-                )
+    ``items`` contains every article — both new candidates and history
+    articles selected as their token-overlap peers — that the model will
+    receive. ``candidate_ids`` is the subset that are new (not yet
+    inserted). The result maps candidate ref_id → list of history ref_ids
+    the model said cover the same story.
+    """
 
-    return DedupDecision(status="new", reason="no LLM match")
+    items: list[ClusterItem]
+    candidate_ids: set[str]
+
+
+def build_batch_plan(
+    candidates: list[dict[str, Any]],
+    history: list[dict[str, Any]],
+    *,
+    config: DedupConfig | None = None,
+) -> BatchPlan:
+    """Pick the set of articles the LLM should see in one prompt.
+
+    Every candidate is included. For each candidate we add the top
+    ``history_pair_cap`` history rows whose token overlap with the
+    candidate exceeds ``llm_threshold``. Each row is included at most
+    once even if multiple candidates peer with it.
+    """
+    cfg = config or DedupConfig()
+
+    items_by_id: dict[str, ClusterItem] = {}
+    candidate_ids: set[str] = set()
+
+    for cand in candidates:
+        rid = _candidate_ref_id(cand)
+        cand["_ref_id"] = rid
+        items_by_id[rid] = _as_cluster_item(rid, cand)
+        candidate_ids.add(rid)
+
+    if not history:
+        return BatchPlan(items=list(items_by_id.values()), candidate_ids=candidate_ids)
+
+    history_token_cache: dict[str, set[str]] = {}
+
+    def hist_tokens(row: dict[str, Any]) -> set[str]:
+        rid = row["id"]
+        if rid not in history_token_cache:
+            history_token_cache[rid] = tokenize(_lead_text(row))
+        return history_token_cache[rid]
+
+    for cand in candidates:
+        cand_tokens = tokenize(_lead_text(cand))
+        if not cand_tokens:
+            continue
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for row in history:
+            score = jaccard(cand_tokens, hist_tokens(row))
+            if score >= cfg.llm_threshold:
+                scored.append((score, row))
+        scored.sort(key=lambda t: t[0], reverse=True)
+        for _, row in scored[: cfg.history_pair_cap]:
+            rid = row["id"]
+            if rid not in items_by_id:
+                items_by_id[rid] = _as_cluster_item(rid, row)
+
+    return BatchPlan(items=list(items_by_id.values()), candidate_ids=candidate_ids)
+
+
+def run_batch(
+    plan: BatchPlan, judge: BatchJudge
+) -> dict[str, list[str]]:
+    """Run the single LLM call and return candidate_id → [matched_ref_ids].
+
+    Non-candidate IDs in the returned mapping are filtered out by the
+    caller (they are history rows that grouped with a candidate).
+    """
+    if not judge.enabled or len(plan.items) < 2:
+        return {}
+
+    groups = judge.cluster(plan.items)
+    if not groups:
+        return {}
+
+    out: dict[str, list[str]] = {}
+    for group in groups:
+        cand_in_group = [r for r in group.ref_ids if r in plan.candidate_ids]
+        other_in_group = [r for r in group.ref_ids if r not in plan.candidate_ids]
+        for cid in cand_in_group:
+            peers = [r for r in group.ref_ids if r != cid]
+            out.setdefault(cid, []).extend(peers)
+        _ = other_in_group  # noqa: F841 — informational only
+    return out
+
+
+# ── helpers ──────────────────────────────────────────────────────────────
+
+
+def _candidate_ref_id(candidate: dict[str, Any]) -> str:
+    """A stable, short ID for a not-yet-inserted candidate."""
+    seed = (
+        candidate.get("canonical_url", "")
+        or candidate.get("source_url", "")
+        or candidate.get("title", "")
+    )
+    return "C-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:10]
+
+
+def _as_cluster_item(ref_id: str, article: dict[str, Any]) -> ClusterItem:
+    return ClusterItem(
+        ref_id=ref_id,
+        title=article.get("title", "") or "",
+        summary=_lead_text(article),
+        source=article.get("source", "") or "",
+    )
 
 
 def _lead_text(article: dict[str, Any]) -> str:
-    """Compose a comparable text from title + summary + first chunk of body."""
     title = article.get("title", "") or ""
     summary = article.get("summary", "") or ""
     body = article.get("body", "") or ""
-    return f"{title}\n{summary}\n{body[:600]}"
+    return f"{title}\n{summary}\n{body[:400]}".strip()

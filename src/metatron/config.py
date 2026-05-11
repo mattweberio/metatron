@@ -42,10 +42,21 @@ class DatabaseConfig:
 
 @dataclass(frozen=True)
 class LlmConfig:
-    """Anthropic Sonnet wrapper for the dedup tiebreaker."""
+    """Claude CLI wrapper for the dedup tiebreaker.
 
-    api_key: str = ""
-    model: str = "claude-sonnet-4-6"
+    Shells out to the locally-installed `claude` binary, which uses your
+    Claude subscription. No API key is needed — the CLI handles auth on
+    your behalf. ``enabled`` here flips on the tiebreaker entirely; ``model``
+    is passed as ``claude -p --model <model>``.
+    """
+
+    enabled: bool = True
+    model: str = "sonnet"
+    binary: str = "claude"
+    # Kill the CLI subprocess only if stdout/stderr have been silent for
+    # this many seconds. A productive call is allowed to run as long as
+    # it needs — wall-clock timeouts waste tokens on perfectly fine calls.
+    idle_timeout_seconds: float = 120.0
 
 
 @dataclass(frozen=True)
@@ -112,8 +123,12 @@ class MetatronConfig:
             ),
             database=DatabaseConfig(path=str(db_section.get("path", ""))),
             llm=LlmConfig(
-                api_key=str(llm_section.get("api_key", "")),
-                model=str(llm_section.get("model", "claude-sonnet-4-6")),
+                enabled=bool(llm_section.get("enabled", True)),
+                model=str(llm_section.get("model", "sonnet")),
+                binary=str(llm_section.get("binary", "claude")),
+                idle_timeout_seconds=float(
+                    llm_section.get("idle_timeout_seconds", 120.0)
+                ),
             ),
             poller=PollerConfig(
                 enabled=bool(poller_section.get("enabled", True)),
@@ -146,11 +161,16 @@ api_token = ""
 path = ""
 
 [llm]
-# Anthropic API key for the cross-outlet dedup tiebreaker (Claude Sonnet).
-# Without this, dedup falls back to URL + normalized-title matching only —
-# cross-outlet duplicates from different sources will leak through.
-api_key = ""
-model = "claude-sonnet-4-6"
+# Cross-outlet dedup tiebreaker via the local `claude` CLI (Claude Code).
+# Uses your Claude subscription — no API key needed. Set enabled = false
+# to skip the tiebreaker entirely (cheaper, but cross-outlet duplicates
+# with different headlines will leak through).
+enabled = true
+model = "sonnet"
+binary = "claude"
+# Kill the CLI subprocess only if stdout has been silent this long.
+# A productive call is never killed on wall-clock alone.
+idle_timeout_seconds = 120.0
 
 [poller]
 # Background polling. Disable to fetch only on-demand via /refresh.

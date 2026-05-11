@@ -233,16 +233,22 @@ class Database:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def insert_article(self, article: dict[str, Any]) -> dict[str, Any]:
+    def insert_article(self, article: dict[str, Any]) -> dict[str, Any] | None:
+        """Insert one article. Returns the inserted row, or ``None`` if a
+        row with this ``(project_id, canonical_url)`` already exists. The
+        race-safe behavior is important: both the background poller and
+        an on-demand /refresh may attempt to insert the same item.
+        """
         aid = article.get("id") or _new_id()
         article["id"] = aid
         with self.connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 INSERT INTO articles
                 (id, project_id, canonical_url, source_url, source, title,
                  summary, body, published, fetched_at, cluster_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, canonical_url) DO NOTHING
                 """,
                 (
                     aid,
@@ -258,7 +264,9 @@ class Database:
                     article.get("cluster_id"),
                 ),
             )
-        return self.get_article(aid)  # type: ignore[return-value]
+            if cur.rowcount == 0:
+                return None
+        return self.get_article(aid)
 
     def get_article(self, article_id: str) -> dict[str, Any] | None:
         with self.connect() as conn:

@@ -7,7 +7,16 @@ from pathlib import Path
 import pytest
 
 from metatron.db import Database
-from metatron.llm import SameStoryJudge
+from metatron.llm import BatchJudge
+
+
+class _NoopJudge(BatchJudge):
+    @property
+    def enabled(self) -> bool:  # type: ignore[override]
+        return False
+
+    def cluster(self, items):  # type: ignore[override]
+        return []
 
 
 @pytest.fixture()
@@ -16,6 +25,6 @@ def db(tmp_path: Path) -> Database:
 
 
 @pytest.fixture()
-def disabled_judge() -> SameStoryJudge:
-    """A judge with no API key — LLM disabled; never invokes the network."""
-    return SameStoryJudge(api_key="")
+def disabled_judge() -> BatchJudge:
+    """A judge stub that never invokes the CLI."""
+    return _NoopJudge()

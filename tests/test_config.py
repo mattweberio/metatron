@@ -56,13 +56,17 @@ class TestSections:
             tmp_path,
             """
             [llm]
-            api_key = "sk-fake"
-            model = "claude-sonnet-4-7"
+            enabled = false
+            model = "opus"
+            binary = "/usr/local/bin/claude"
+            idle_timeout_seconds = 30.0
             """,
         )
         config = MetatronConfig.from_file(path)
-        assert config.llm.api_key == "sk-fake"
-        assert config.llm.model == "claude-sonnet-4-7"
+        assert config.llm.enabled is False
+        assert config.llm.model == "opus"
+        assert config.llm.binary == "/usr/local/bin/claude"
+        assert config.llm.idle_timeout_seconds == 30.0
 
     def test_poller_section(self, tmp_path: Path) -> None:
         path = _write(

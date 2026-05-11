@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field
 from metatron.config import MetatronConfig
 from metatron.db import Database
 from metatron.dedup import DedupConfig
-from metatron.llm import SameStoryJudge
+from metatron.llm import BatchJudge
 from metatron.poller import Poller, refresh_project_now
 
 logger = logging.getLogger("metatron.api")
@@ -93,6 +93,7 @@ class RefreshOut(BaseModel):
     new_articles: int
     duplicates: int
     cluster_joins: int
+    feed_errors: int = 0
 
 
 # ── factory ─────────────────────────────────────────────────────────────
@@ -102,7 +103,7 @@ def create_app(
     *,
     config: MetatronConfig,
     db: Database,
-    judge: SameStoryJudge,
+    judge: BatchJudge,
     poller: Poller | None = None,
 ) -> FastAPI:
     """Build the FastAPI app wired to the given dependencies."""
