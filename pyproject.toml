@@ -1,8 +1,21 @@
 [project]
-name = "metatron"
-version = "0.2.0"
-description = "Multi-project RSS feed manager with cross-outlet deduplication"
+name = "metatron-cli"
+version = "0.2.1"
+description = "Multi-project web feed manager with cross-outlet deduplication"
+readme = "README.md"
 requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "Matt Weber", email = "matt.weber@beefree.io" }]
+keywords = ["rss", "feeds", "deduplication", "news", "aggregator", "web", "ingestion"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Internet :: WWW/HTTP :: Indexing/Search",
+    "Topic :: Text Processing :: Markup",
+]
 
 dependencies = [
     "feedparser>=6.0",
@@ -22,6 +35,11 @@ test = [
 
 [project.scripts]
 metatron = "metatron.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/mattweberio/metatron"
+Repository = "https://github.com/mattweberio/metatron"
+Issues = "https://github.com/mattweberio/metatron/issues"
 
 [build-system]
 requires = ["setuptools>=68.0"]

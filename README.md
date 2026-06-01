@@ -1,18 +1,24 @@
 # Metatron
 
-Multi-project RSS feed manager with cross-outlet deduplication.
+Multi-project web feed manager with cross-outlet deduplication.
 
-You point Metatron at RSS feeds, organized by project. It polls them, dedups
+You point Metatron at sources, organized by project. It polls them, dedups
 the articles (URL canonicalization → normalized title → token overlap →
 LLM tiebreaker), and serves you the unique articles via a small HTTP API.
+RSS is the source it speaks today; the architecture is medium-agnostic and
+grows to other web sources over time.
 
 It does this one thing. It doesn't curate, it doesn't summarize, it doesn't
 have opinions about what's interesting. That's for whatever calls it.
 
 ## Install
 
+The CLI is `metatron`. The published package is `metatron-cli` (the bare
+`metatron` name was already taken on PyPI):
+
 ```bash
-pipx install /path/to/homura-metatron
+pipx install metatron-cli                                   # from PyPI
+pipx install git+https://github.com/mattweberio/metatron    # from GitHub (latest main)
 ```
 
 ## Configure
@@ -130,3 +136,7 @@ python3 -m pytest -q
 
 Tests cover normalization, the DB layer, the dedup pipeline (with a fake
 LLM judge), the feed poller (with mocked RSS), and the API surface.
+
+## License
+
+MIT. See [LICENSE](./LICENSE).

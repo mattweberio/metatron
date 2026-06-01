@@ -1,0 +1,17 @@
+{
+  "name": "metatron-cli",
+  "version": "0.0.1",
+  "description": "Metatron is a Python tool — install it from PyPI (pip/pipx), not npm. This npm name is a reserved placeholder.",
+  "keywords": ["metatron", "rss", "feeds", "deduplication", "placeholder"],
+  "license": "MIT",
+  "author": "Matt Weber",
+  "homepage": "https://github.com/mattweberio/metatron#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mattweberio/metatron.git"
+  },
+  "bugs": {
+    "url": "https://github.com/mattweberio/metatron/issues"
+  },
+  "files": ["README.md"]
+}
