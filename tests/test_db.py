@@ -350,3 +350,97 @@ class TestArticleCategories:
         db = Database(path=path)
         cols = {r["title"]: r["category"] for r in db.list_articles("p1")}
         assert cols == {"Legacy": ""}  # column exists, default empty, row intact
+
+
+class TestCategoryClusterAware:
+    def _art(self, db, pid, n, source, cat):
+        return db.insert_article({
+            "project_id": pid, "canonical_url": f"https://x/{n}", "source_url": f"https://x/{n}",
+            "source": source, "title": f"T{n}", "category": cat,
+        })
+
+    def test_cross_category_cluster_surfaces_under_member_category(self, db: Database) -> None:
+        # Canonical is 'news'; a clustered member is 'writing'. Filtering by
+        # 'writing' must still surface the canonical (the story is writing-sourced).
+        p = db.create_project("alpha")
+        canon = self._art(db, p["id"], 1, "News Co", "news")
+        member = self._art(db, p["id"], 2, "Essayist", "writing")
+        cid = db.create_cluster(p["id"], canon["id"])
+        db.attach_to_cluster(canon["id"], cid)
+        db.attach_to_cluster(member["id"], cid)
+
+        ids = {a["id"] for a in db.list_articles(p["id"], categories="writing")}
+        assert canon["id"] in ids          # surfaces via the writing member
+        assert member["id"] not in ids      # non-canonical stays hidden (deduped)
+        # And it still surfaces under the canonical's own category.
+        assert canon["id"] in {a["id"] for a in db.list_articles(p["id"], categories="news")}
+        # A category present nowhere in the cluster returns nothing.
+        assert db.list_articles(p["id"], categories="dev") == []
+
+    def test_singleton_uses_its_own_category_only(self, db: Database) -> None:
+        p = db.create_project("alpha")
+        self._art(db, p["id"], 1, "S", "writing")  # no cluster
+        assert len(db.list_articles(p["id"], categories="writing")) == 1
+        assert db.list_articles(p["id"], categories="news") == []
+
+
+class TestCategoryCombosAndMigration:
+    def test_since_and_category_combine(self, db: Database) -> None:
+        p = db.create_project("alpha")
+        old = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+        new = datetime.now(timezone.utc).isoformat()
+        db.insert_article({"project_id": p["id"], "canonical_url": "https://x/1", "source_url": "https://x/1",
+                           "source": "X", "title": "old-writing", "category": "writing", "fetched_at": old})
+        db.insert_article({"project_id": p["id"], "canonical_url": "https://x/2", "source_url": "https://x/2",
+                           "source": "Y", "title": "new-writing", "category": "writing", "fetched_at": new})
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+        titles = [a["title"] for a in db.list_articles(p["id"], since=cutoff, categories="writing")]
+        assert titles == ["new-writing"]
+
+    def test_filter_excludes_blank_category_legacy_rows(self, db: Database) -> None:
+        p = db.create_project("alpha")
+        db.insert_article({"project_id": p["id"], "canonical_url": "https://x/1", "source_url": "https://x/1",
+                           "source": "X", "title": "legacy", "category": ""})
+        assert db.list_articles(p["id"], categories="writing") == []
+        assert len(db.list_articles(p["id"])) == 1  # unfiltered still sees it
+
+    def test_backfill_deterministic_on_duplicate_feed_names(self, db: Database) -> None:
+        # Two feeds share a name with different categories — backfill must be
+        # deterministic (ORDER BY category), not insertion-order dependent.
+        p = db.create_project("alpha")
+        db.add_feed(p["id"], "https://a/rss", "Dup", category="writing")
+        db.add_feed(p["id"], "https://b/rss", "Dup", category="news")
+        db.insert_article({"project_id": p["id"], "canonical_url": "https://x/1", "source_url": "https://x/1",
+                           "source": "Dup", "title": "T1", "category": ""})
+        db.backfill_article_categories(p["id"])
+        # ORDER BY f.category -> 'news' sorts before 'writing'
+        assert db.list_articles(p["id"])[0]["category"] == "news"
+
+    def test_migration_preserves_rows_creates_index_and_is_idempotent(self, tmp_path) -> None:
+        path = tmp_path / "legacy.db"
+        conn = sqlite3.connect(path)
+        conn.executescript(
+            """
+            CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL);
+            CREATE TABLE articles (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, canonical_url TEXT NOT NULL,
+                source_url TEXT NOT NULL, source TEXT NOT NULL, title TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
+                published TEXT, fetched_at TEXT NOT NULL, cluster_id TEXT,
+                UNIQUE(project_id, canonical_url)
+            );
+            INSERT INTO projects VALUES ('p1', 'alpha', '2026-01-01T00:00:00+00:00');
+            INSERT INTO articles (id, project_id, canonical_url, source_url, source, title, fetched_at)
+                VALUES ('a1','p1','https://x/1','https://x/1','X','One','2026-01-01T00:00:00+00:00'),
+                       ('a2','p1','https://x/2','https://x/2','Y','Two','2026-01-02T00:00:00+00:00');
+            """
+        )
+        conn.commit(); conn.close()
+
+        Database(path=path)            # first open migrates
+        db2 = Database(path=path)      # second open must be a no-op (idempotent)
+        rows = {r["title"]: r["category"] for r in db2.list_articles("p1")}
+        assert rows == {"One": "", "Two": ""}      # both rows preserved, default ''
+        with db2.connect() as conn:
+            idx = {r[1] for r in conn.execute("PRAGMA index_list(articles)")}
+            assert "idx_articles_category" in idx

@@ -12,6 +12,7 @@ Endpoints:
   DELETE /feeds/{feed_id}                — remove a feed
   GET    /projects/{project_id}/articles — list deduped articles (?since=, ?category=, ?limit=)
   GET    /articles/{article_id}          — fetch one article with body + cluster members
+  GET    /projects/{project_id}/articles/{article_id} — same, project-scoped (404 if not in project)
   POST   /projects/{project_id}/refresh  — force a synchronous poll of this project's feeds
   GET    /health                         — liveness probe (no auth)
 
@@ -214,6 +215,16 @@ def create_app(
         )
         return [_article_to_out(r) for r in rows]
 
+    def _article_detail(row: dict[str, Any]) -> ArticleDetailOut:
+        members: list[dict[str, Any]] = []
+        if row.get("cluster_id"):
+            members = db.article_cluster_members(row["cluster_id"])
+        return ArticleDetailOut(
+            **_article_to_out(row).model_dump(),
+            body=row.get("body", ""),
+            cluster_members=members,
+        )
+
     @app.get(
         "/articles/{article_id}",
         response_model=ArticleDetailOut,
@@ -223,14 +234,21 @@ def create_app(
         row = db.get_article(article_id)
         if not row:
             raise HTTPException(status_code=404, detail="Article not found")
-        members: list[dict[str, Any]] = []
-        if row.get("cluster_id"):
-            members = db.article_cluster_members(row["cluster_id"])
-        return ArticleDetailOut(
-            **_article_to_out(row).model_dump(),
-            body=row.get("body", ""),
-            cluster_members=members,
-        )
+        return _article_detail(row)
+
+    # Project-scoped alias. Consistent with every other article/feed route
+    # (which are all /projects/{id}/...), and tighter: it 404s when the
+    # article belongs to a different project rather than leaking it.
+    @app.get(
+        "/projects/{project_id}/articles/{article_id}",
+        response_model=ArticleDetailOut,
+        dependencies=[Depends(require_auth)],
+    )
+    async def get_project_article(project_id: str, article_id: str) -> ArticleDetailOut:
+        row = db.get_article(article_id)
+        if not row or row.get("project_id") != project_id:
+            raise HTTPException(status_code=404, detail="Article not found")
+        return _article_detail(row)
 
     # ── on-demand refresh ────────────────────────────────────────────────
     @app.post(

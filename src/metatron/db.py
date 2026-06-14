@@ -316,7 +316,21 @@ class Database:
             cats = [c.strip() for c in categories.split(",") if c.strip()]
             if cats:
                 placeholders = ",".join("?" * len(cats))
-                where += f" AND a.category IN ({placeholders})"
+                # Cluster-aware: category is a property of the source feed,
+                # but a deduped cluster can span feeds of different
+                # categories and only the canonical row surfaces. Show the
+                # canonical if ITS category matches OR any member of its
+                # cluster matches — so filtering on "writing" never silently
+                # drops a writing-sourced story that clustered under another
+                # category's canonical.
+                where += (
+                    f" AND (a.category IN ({placeholders})"
+                    " OR (a.cluster_id IS NOT NULL AND EXISTS ("
+                    "  SELECT 1 FROM articles m"
+                    "   WHERE m.cluster_id = a.cluster_id"
+                    f"   AND m.category IN ({placeholders}))))"
+                )
+                params.extend(cats)
                 params.extend(cats)
         if deduped:
             # Either no cluster (singleton — itself canonical) OR the row IS
@@ -355,6 +369,8 @@ class Database:
                        SELECT f.category FROM feeds f
                         WHERE f.project_id = articles.project_id
                           AND f.name = articles.source
+                          AND f.category != ''
+                        ORDER BY f.category
                         LIMIT 1
                    )
                  WHERE project_id = ?

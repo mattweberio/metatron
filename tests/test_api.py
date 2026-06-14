@@ -773,6 +773,7 @@ class TestOpenAPI:
         "/projects/{project_id}/refresh",
         "/feeds/{feed_id}",
         "/articles/{article_id}",
+        "/projects/{project_id}/articles/{article_id}",
     }
 
     def test_openapi_spec_lists_every_documented_endpoint(self, tmp_path: Path) -> None:
@@ -840,3 +841,37 @@ class TestArticleCategoryFilter:
             for r in client.get(f"/projects/{pid}/articles?category=writing,ideas").json()
         }
         assert titles == {"T1", "T3"}
+
+
+class TestArticleDetailAndProjectScopedRoute:
+    def _seed_one(self, tmp_path):
+        client, db = _client(tmp_path)
+        pid = _make_project(client)
+        _add_feed(client, pid, "https://w/rss", name="W", category="writing")
+        with patch("metatron.poller.parse_feed") as mock_parse:
+            mock_parse.return_value = [_fetched("Essay", "https://w/1", source="W")]
+            client.post(f"/projects/{pid}/refresh")
+        aid = client.get(f"/projects/{pid}/articles").json()[0]["id"]
+        return client, pid, aid
+
+    def test_bare_detail_includes_category(self, tmp_path: Path) -> None:
+        client, pid, aid = self._seed_one(tmp_path)
+        d = client.get(f"/articles/{aid}").json()
+        assert d["category"] == "writing"
+        assert "body" in d and "cluster_members" in d
+
+    def test_project_scoped_detail_ok(self, tmp_path: Path) -> None:
+        client, pid, aid = self._seed_one(tmp_path)
+        r = client.get(f"/projects/{pid}/articles/{aid}")
+        assert r.status_code == 200
+        assert r.json()["category"] == "writing"
+
+    def test_project_scoped_detail_wrong_project_is_404(self, tmp_path: Path) -> None:
+        client, pid, aid = self._seed_one(tmp_path)
+        other = _make_project(client, name="other")
+        r = client.get(f"/projects/{other}/articles/{aid}")
+        assert r.status_code == 404
+
+    def test_project_scoped_detail_unknown_article_is_404(self, tmp_path: Path) -> None:
+        client, pid, aid = self._seed_one(tmp_path)
+        assert client.get(f"/projects/{pid}/articles/does-not-exist").status_code == 404
