@@ -10,7 +10,7 @@ Endpoints:
   POST   /projects/{project_id}/feeds    — add a feed to a project
   GET    /projects/{project_id}/feeds    — list feeds for a project
   DELETE /feeds/{feed_id}                — remove a feed
-  GET    /projects/{project_id}/articles — list deduped articles (?since=, ?limit=)
+  GET    /projects/{project_id}/articles — list deduped articles (?since=, ?category=, ?limit=)
   GET    /articles/{article_id}          — fetch one article with body + cluster members
   POST   /projects/{project_id}/refresh  — force a synchronous poll of this project's feeds
   GET    /health                         — liveness probe (no auth)
@@ -81,6 +81,7 @@ class ArticleOut(BaseModel):
     published: str | None
     fetched_at: str
     cluster_id: str | None
+    category: str
 
 
 class ArticleDetailOut(ArticleOut):
@@ -199,11 +200,18 @@ def create_app(
     async def list_articles(
         project_id: str,
         since: str | None = Query(default=None),
+        category: str | None = Query(
+            default=None,
+            description="Comma-separated category filter (e.g. 'writing,ideas'). "
+            "Omit for all categories.",
+        ),
         limit: int = Query(default=50, ge=1, le=500),
     ) -> list[ArticleOut]:
         if not db.get_project(project_id):
             raise HTTPException(status_code=404, detail="Project not found")
-        rows = db.list_articles(project_id, since=since, limit=limit, deduped=True)
+        rows = db.list_articles(
+            project_id, since=since, categories=category, limit=limit, deduped=True
+        )
         return [_article_to_out(r) for r in rows]
 
     @app.get(
@@ -277,6 +285,7 @@ def _article_to_out(row: dict[str, Any]) -> ArticleOut:
         published=row.get("published"),
         fetched_at=row["fetched_at"],
         cluster_id=row.get("cluster_id"),
+        category=row.get("category", "") or "",
     )
 
 

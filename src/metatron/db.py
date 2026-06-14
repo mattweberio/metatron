@@ -6,7 +6,7 @@ default; override with [database].path in config.toml).
 Schema:
   projects(id, name, created_at)
   feeds(id, project_id, url, name, category, enabled, poll_interval_seconds, last_polled, last_error)
-  articles(id, project_id, canonical_url, source_url, source, title, summary, body, published, fetched_at, cluster_id)
+  articles(id, project_id, canonical_url, source_url, source, title, summary, body, published, fetched_at, cluster_id, category)
   clusters(id, project_id, canonical_article_id, created_at)
 
 A "cluster" is a deduplicated group of articles all covering the same story
@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS articles (
     published      TEXT,
     fetched_at     TEXT NOT NULL,
     cluster_id     TEXT REFERENCES clusters(id) ON DELETE SET NULL,
+    category       TEXT NOT NULL DEFAULT '',
     UNIQUE(project_id, canonical_url)
 );
 
@@ -95,8 +96,24 @@ class Database:
         self._local = threading.local()
         with self.connect() as conn:
             conn.executescript(_SCHEMA)
+            self._migrate(conn)
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA foreign_keys = ON")
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """Idempotent, version-less migrations for databases created before a
+        column existed. ``CREATE TABLE IF NOT EXISTS`` cannot add columns to an
+        existing table, so we guard each ALTER with a PRAGMA check."""
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(articles)")}
+        if "category" not in cols:
+            conn.execute(
+                "ALTER TABLE articles ADD COLUMN category TEXT NOT NULL DEFAULT ''"
+            )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_articles_category "
+            "ON articles(project_id, category)"
+        )
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -246,8 +263,8 @@ class Database:
                 """
                 INSERT INTO articles
                 (id, project_id, canonical_url, source_url, source, title,
-                 summary, body, published, fetched_at, cluster_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 summary, body, published, fetched_at, cluster_id, category)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(project_id, canonical_url) DO NOTHING
                 """,
                 (
@@ -262,6 +279,7 @@ class Database:
                     article.get("published"),
                     article.get("fetched_at") or _now_iso(),
                     article.get("cluster_id"),
+                    article.get("category", ""),
                 ),
             )
             if cur.rowcount == 0:
@@ -279,6 +297,7 @@ class Database:
         self,
         project_id: str,
         since: str | None = None,
+        categories: str | None = None,
         limit: int = 100,
         deduped: bool = True,
     ) -> list[dict[str, Any]]:
@@ -293,6 +312,12 @@ class Database:
         if since:
             where += " AND a.fetched_at >= ?"
             params.append(since)
+        if categories:
+            cats = [c.strip() for c in categories.split(",") if c.strip()]
+            if cats:
+                placeholders = ",".join("?" * len(cats))
+                where += f" AND a.category IN ({placeholders})"
+                params.extend(cats)
         if deduped:
             # Either no cluster (singleton — itself canonical) OR the row IS
             # the canonical of its cluster.
@@ -313,6 +338,37 @@ class Database:
                 params,
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def backfill_article_categories(self, project_id: str) -> int:
+        """One-time: stamp existing articles with their source feed's category.
+
+        Articles carry no feed_id, but the poller sets ``source`` to the feed's
+        ``name``, so we join on (project_id, source = feeds.name). Only fills
+        rows whose category is still blank; unmatched rows are left empty.
+        Returns the number of rows updated.
+        """
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE articles
+                   SET category = (
+                       SELECT f.category FROM feeds f
+                        WHERE f.project_id = articles.project_id
+                          AND f.name = articles.source
+                        LIMIT 1
+                   )
+                 WHERE project_id = ?
+                   AND category = ''
+                   AND EXISTS (
+                       SELECT 1 FROM feeds f
+                        WHERE f.project_id = articles.project_id
+                          AND f.name = articles.source
+                          AND f.category != ''
+                   )
+                """,
+                (project_id,),
+            )
+            return cur.rowcount
 
     def create_cluster(
         self, project_id: str, canonical_article_id: str

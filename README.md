@@ -74,6 +74,10 @@ curl -s -X POST "$BASE/projects/$PROJECT_ID/feeds" \
 curl -s -H "Authorization: Bearer $TOKEN" \
   "$BASE/projects/$PROJECT_ID/articles?limit=20"
 
+# List only articles from feeds in given categories (comma-separated; omit for all)
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "$BASE/projects/$PROJECT_ID/articles?category=writing,ideas&limit=20"
+
 # Force a synchronous refresh
 curl -s -X POST -H "Authorization: Bearer $TOKEN" \
   "$BASE/projects/$PROJECT_ID/refresh"
@@ -124,7 +128,7 @@ constraints on. Override with `[database].path` in config.
 | POST   | `/projects/{id}/feeds`                | Add a feed                                   |
 | GET    | `/projects/{id}/feeds`                | List feeds                                   |
 | DELETE | `/feeds/{id}`                         | Remove a feed                                |
-| GET    | `/projects/{id}/articles?since=&limit=` | List deduped articles                      |
+| GET    | `/projects/{id}/articles?since=&category=&limit=` | List deduped articles (`category` is a comma-separated filter; omit for all) |
 | POST   | `/projects/{id}/refresh`              | Synchronously poll project's feeds           |
 | GET    | `/articles/{id}`                      | Article detail + cluster members             |
 

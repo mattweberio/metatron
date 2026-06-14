@@ -186,6 +186,7 @@ def poll_feeds(
             "summary": item.summary,
             "body": item.body,
             "published": item.published.isoformat() if item.published else None,
+            "category": feed.get("category", ""),
         }
 
         # Cheap-decide against history plus already-queued candidates (so a

@@ -363,6 +363,7 @@ class TestArticles:
         assert set(row) == {
             "id", "project_id", "canonical_url", "source_url", "source",
             "title", "summary", "published", "fetched_at", "cluster_id",
+            "category",
         }
         assert row["title"] == "Title"
         assert row["summary"] == "sum"
@@ -794,3 +795,48 @@ class TestOpenAPI:
         assert "limit" in by_name
         assert by_name["limit"]["schema"]["minimum"] == 1
         assert by_name["limit"]["schema"]["maximum"] == 500
+
+
+class TestArticleCategoryFilter:
+    def test_article_carries_feed_category(self, tmp_path: Path) -> None:
+        client, _ = _client(tmp_path)
+        pid = _make_project(client)
+        _add_feed(client, pid, "https://w/rss", name="W", category="writing")
+        with patch("metatron.poller.parse_feed") as mock_parse:
+            mock_parse.return_value = [_fetched("Essay", "https://w/1", source="W")]
+            client.post(f"/projects/{pid}/refresh")
+        rows = client.get(f"/projects/{pid}/articles").json()
+        assert rows[0]["category"] == "writing"
+
+    def test_filter_by_category_param(self, tmp_path: Path) -> None:
+        client, _ = _client(tmp_path)
+        pid = _make_project(client)
+        _add_feed(client, pid, "https://w/rss", name="W", category="writing")
+        with patch("metatron.poller.parse_feed") as mock_parse:
+            mock_parse.return_value = [_fetched("Essay", "https://w/1", source="W")]
+            client.post(f"/projects/{pid}/refresh")
+        assert len(client.get(f"/projects/{pid}/articles?category=writing").json()) == 1
+        assert client.get(f"/projects/{pid}/articles?category=news").json() == []
+        # No category param is the existing behavior: everything.
+        assert len(client.get(f"/projects/{pid}/articles").json()) == 1
+
+    def test_filter_accepts_multiple_categories(self, tmp_path: Path) -> None:
+        client, db = _client(tmp_path)
+        pid = _make_project(client)
+        # Insert directly so we control categories without polling many feeds.
+        for n, cat in [(1, "writing"), (2, "news"), (3, "ideas")]:
+            db.insert_article(
+                {
+                    "project_id": pid,
+                    "canonical_url": f"https://x/{n}",
+                    "source_url": f"https://x/{n}",
+                    "source": "X",
+                    "title": f"T{n}",
+                    "category": cat,
+                }
+            )
+        titles = {
+            r["title"]
+            for r in client.get(f"/projects/{pid}/articles?category=writing,ideas").json()
+        }
+        assert titles == {"T1", "T3"}

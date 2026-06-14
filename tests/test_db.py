@@ -238,3 +238,115 @@ class TestArticlesAndClusters:
         db.attach_to_cluster(b["id"], cluster_id)
         members = db.article_cluster_members(cluster_id)
         assert {m["title"] for m in members} == {"A", "B"}
+
+
+class TestArticleCategories:
+    def test_insert_article_stores_category(self, db: Database) -> None:
+        p = db.create_project("alpha")
+        art = db.insert_article(
+            {
+                "project_id": p["id"],
+                "canonical_url": "https://x/1",
+                "source_url": "https://x/1",
+                "source": "X",
+                "title": "Hello",
+                "category": "writing",
+            }
+        )
+        assert db.get_article(art["id"])["category"] == "writing"
+
+    def test_insert_article_defaults_category_to_empty(self, db: Database) -> None:
+        p = db.create_project("alpha")
+        art = db.insert_article(
+            {
+                "project_id": p["id"],
+                "canonical_url": "https://x/1",
+                "source_url": "https://x/1",
+                "source": "X",
+                "title": "Hello",
+            }
+        )
+        assert db.get_article(art["id"])["category"] == ""
+
+    def _seed(self, db: Database, project_id: str, n: int, source: str, category: str) -> None:
+        db.insert_article(
+            {
+                "project_id": project_id,
+                "canonical_url": f"https://x/{n}",
+                "source_url": f"https://x/{n}",
+                "source": source,
+                "title": f"T{n}",
+                "category": category,
+            }
+        )
+
+    def test_list_articles_filter_by_single_category(self, db: Database) -> None:
+        p = db.create_project("alpha")
+        self._seed(db, p["id"], 1, "X", "writing")
+        self._seed(db, p["id"], 2, "Y", "news")
+        rows = db.list_articles(p["id"], categories="writing")
+        assert [r["title"] for r in rows] == ["T1"]
+
+    def test_list_articles_filter_by_multiple_categories(self, db: Database) -> None:
+        p = db.create_project("alpha")
+        self._seed(db, p["id"], 1, "X", "writing")
+        self._seed(db, p["id"], 2, "Y", "news")
+        self._seed(db, p["id"], 3, "Z", "ideas")
+        titles = {r["title"] for r in db.list_articles(p["id"], categories="writing,ideas")}
+        assert titles == {"T1", "T3"}
+
+    def test_list_articles_no_category_returns_all(self, db: Database) -> None:
+        p = db.create_project("alpha")
+        self._seed(db, p["id"], 1, "X", "writing")
+        self._seed(db, p["id"], 2, "Y", "news")
+        assert len(db.list_articles(p["id"])) == 2
+
+    def test_list_articles_blank_category_is_ignored(self, db: Database) -> None:
+        p = db.create_project("alpha")
+        self._seed(db, p["id"], 1, "X", "writing")
+        self._seed(db, p["id"], 2, "Y", "news")
+        # An empty/whitespace category string must not filter anything out.
+        assert len(db.list_articles(p["id"], categories="")) == 2
+        assert len(db.list_articles(p["id"], categories="  ,  ")) == 2
+
+    def test_backfill_article_categories_from_feed(self, db: Database) -> None:
+        p = db.create_project("alpha")
+        # Feeds carry the category; pre-existing articles do not.
+        db.add_feed(p["id"], "https://x/rss", "X", category="writing")
+        db.add_feed(p["id"], "https://y/rss", "Y", category="news")
+        self._seed(db, p["id"], 1, "X", "")  # legacy article, no category
+        self._seed(db, p["id"], 2, "Y", "")
+        self._seed(db, p["id"], 3, "Unknown", "")  # no matching feed
+        updated = db.backfill_article_categories(p["id"])
+        assert updated == 2
+        cats = {r["title"]: r["category"] for r in db.list_articles(p["id"])}
+        assert cats["T1"] == "writing"
+        assert cats["T2"] == "news"
+        assert cats["T3"] == ""  # unmatched stays empty
+
+    def test_migration_adds_category_to_legacy_db(self, tmp_path) -> None:
+        # Simulate a pre-category articles table, then open it with Database()
+        # and confirm the guarded migration adds the column without data loss.
+        path = tmp_path / "legacy.db"
+        conn = sqlite3.connect(path)
+        conn.executescript(
+            """
+            CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL);
+            CREATE TABLE articles (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, canonical_url TEXT NOT NULL,
+                source_url TEXT NOT NULL, source TEXT NOT NULL, title TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
+                published TEXT, fetched_at TEXT NOT NULL, cluster_id TEXT,
+                UNIQUE(project_id, canonical_url)
+            );
+            INSERT INTO projects VALUES ('p1', 'alpha', '2026-01-01T00:00:00+00:00');
+            INSERT INTO articles (id, project_id, canonical_url, source_url, source, title, fetched_at)
+                VALUES ('a1', 'p1', 'https://x/1', 'https://x/1', 'X', 'Legacy', '2026-01-01T00:00:00+00:00');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        db = Database(path=path)
+        cols = {r["title"]: r["category"] for r in db.list_articles("p1")}
+        assert cols == {"Legacy": ""}  # column exists, default empty, row intact
