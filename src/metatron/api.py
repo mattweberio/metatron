@@ -109,7 +109,7 @@ def create_app(
     poller: Poller | None = None,
 ) -> FastAPI:
     """Build the FastAPI app wired to the given dependencies."""
-    app = FastAPI(title="Metatron", version="0.2.0")
+    app = FastAPI(title="Metatron", version="0.2.1")
 
     expected_token = config.api.api_token
 

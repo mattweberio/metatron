@@ -1,6 +1,6 @@
 """Metatron — multi-project RSS feed manager with cross-outlet deduplication."""
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 from metatron.config import (
     ApiConfig,

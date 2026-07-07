@@ -1,15 +1,31 @@
 # Metatron
 
+[![PyPI version](https://img.shields.io/pypi/v/metatron-cli.svg)](https://pypi.org/project/metatron-cli/)
+[![Python versions](https://img.shields.io/pypi/pyversions/metatron-cli.svg)](https://pypi.org/project/metatron-cli/)
+[![CI](https://github.com/mattweberio/metatron/actions/workflows/ci.yml/badge.svg)](https://github.com/mattweberio/metatron/actions/workflows/ci.yml)
+[![license](https://img.shields.io/pypi/l/metatron-cli.svg)](./LICENSE)
+
 Multi-project web feed manager with cross-outlet deduplication.
 
 You point Metatron at sources, organized by project. It polls them, dedups
-the articles (URL canonicalization → normalized title → token overlap →
+the articles (URL canonicalization -> normalized title -> token overlap ->
 LLM tiebreaker), and serves you the unique articles via a small HTTP API.
 RSS is the source it speaks today; the architecture is medium-agnostic and
 grows to other web sources over time.
 
 It does this one thing. It doesn't curate, it doesn't summarize, it doesn't
 have opinions about what's interesting. That's for whatever calls it.
+
+## Features
+
+- Project-scoped feed collections, so unrelated reading workflows stay separate.
+- Per-feed categories, copied onto fetched articles for filtered reading.
+- Deduplicated article lists that keep one canonical article per story while
+  preserving alternate sources on the detail endpoint.
+- Cheap deterministic duplicate checks before the optional Claude CLI
+  tiebreaker runs.
+- SQLite storage with no external service dependency.
+- Small bearer-authenticated FastAPI surface for callers and dashboards.
 
 ## Install
 
@@ -21,6 +37,8 @@ pipx install metatron-cli                                   # from PyPI
 pipx install git+https://github.com/mattweberio/metatron    # from GitHub (latest main)
 ```
 
+Python 3.12 or newer is required.
+
 ## Configure
 
 ```bash
@@ -28,20 +46,24 @@ metatron config init       # writes ~/.config/metatron/config.toml
 metatron config show       # prints the resolved config
 ```
 
-Edit `~/.config/metatron/config.toml`. The LLM tiebreaker — needed to catch
-"same story, different outlet" duplicates — requires an Anthropic API key:
+Edit `~/.config/metatron/config.toml`. The optional LLM tiebreaker is used to
+catch "same story, different outlet" duplicates after cheap URL/title/token
+checks. It shells out to the local `claude` CLI, so it uses your existing Claude
+CLI authentication rather than an API key in the Metatron config:
 
 ```toml
 [llm]
-api_key = "sk-ant-..."
-model = "claude-sonnet-4-6"
+enabled = true
+model = "sonnet"
+binary = "claude"
 
 [api]
 api_token = "your-bearer-token"
 ```
 
-Without an LLM key, dedup falls back to URL + normalized-title matching only.
-Cross-outlet duplicates from different sources will leak through.
+With `[llm].enabled = false`, dedup still uses canonical URL, normalized title,
+and token-overlap shortlisting. The Claude tiebreaker is what catches harder
+"same story, different headline" duplicates across outlets.
 
 ## Run
 
@@ -63,12 +85,12 @@ curl -s -X POST "$BASE/projects" \
   -H "Content-Type: application/json" \
   -d '{"name": "ai-news"}'
 
-# Add feeds
+# Add feeds. Categories are optional but useful for filtered reading.
 PROJECT_ID=...
 curl -s -X POST "$BASE/projects/$PROJECT_ID/feeds" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"url": "https://hnrss.org/frontpage"}'
+  -d '{"url": "https://hnrss.org/frontpage", "name": "Hacker News", "category": "tech"}'
 
 # List deduplicated articles
 curl -s -H "Authorization: Bearer $TOKEN" \
@@ -99,14 +121,40 @@ Where `feeds.json` is:
 }
 ```
 
+## Categories
+
+Feeds can carry a free-form `category` such as `tech`, `ai`, `writing`, or
+`ideas`. When Metatron stores an article, it copies the feed category onto the
+article row. That makes category filtering stable even if you later rename the
+feed.
+
+```bash
+# Add a categorized feed
+curl -s -X POST "$BASE/projects/$PROJECT_ID/feeds" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"url": "https://example.com/rss.xml", "name": "Example", "category": "ideas"}'
+
+# Read only one category
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "$BASE/projects/$PROJECT_ID/articles?category=ideas"
+
+# Read several categories
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "$BASE/projects/$PROJECT_ID/articles?category=tech,ai,writing"
+```
+
+The filter is comma-separated and exact-match after trimming whitespace. Omit
+`category` to read all categories.
+
 ## How dedup works
 
 Cheapest-to-most-expensive, short-circuits on first match:
 
-1. **Canonical URL.** Strip `utm_*`, `fbclid`, etc. Same canonical URL → exact duplicate, dropped.
-2. **Normalized title.** Lowercase, drop punctuation, strip newsroom prefixes ("BREAKING: ", "UPDATE - "). Same → joins the existing article's cluster.
-3. **Token overlap.** Jaccard similarity on title + summary tokens. ≥0.12 → shortlist candidate (top 5).
-4. **Sonnet tiebreaker.** Claude Sonnet reads both articles and decides "same story" or "different story." Same → joins cluster.
+1. **Canonical URL.** Strip `utm_*`, `fbclid`, etc. Same canonical URL means exact duplicate, dropped.
+2. **Normalized title.** Lowercase, drop punctuation, strip newsroom prefixes like `BREAKING:` and `UPDATE -`. Same normalized title joins the existing article's cluster.
+3. **Token overlap.** Jaccard similarity on title and summary tokens. Scores at or above `0.12` shortlist candidates.
+4. **Claude tiebreaker.** If enabled, Claude reads shortlisted pairs and decides whether they cover the same story.
 
 Articles in a cluster are stored individually (you can see the alternative
 sources via `GET /articles/{id}`) but `/projects/{id}/articles` returns
@@ -135,11 +183,29 @@ constraints on. Override with `[database].path` in config.
 ## Development
 
 ```bash
-python3 -m pytest -q
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -U pip
+python -m pip install -e '.[dev]'
+python -m pytest -q
 ```
 
 Tests cover normalization, the DB layer, the dedup pipeline (with a fake
 LLM judge), the feed poller (with mocked RSS), and the API surface.
+
+Release instructions live in [RELEASING.md](./RELEASING.md). Public repo
+contribution and security guidance live in [CONTRIBUTING.md](./CONTRIBUTING.md)
+and [SECURITY.md](./SECURITY.md).
+
+## Package metadata
+
+| Field | Value |
+| --- | --- |
+| PyPI distribution | `metatron-cli` |
+| Installed command | `metatron` |
+| Source | <https://github.com/mattweberio/metatron> |
+| Issues | <https://github.com/mattweberio/metatron/issues> |
+| License | MIT |
 
 ## License
 
